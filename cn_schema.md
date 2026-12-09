@@ -785,7 +785,7 @@ A **Driver** can be assigned to one **Vehicle** at a time. Each **Vehicle** has 
 **Search fields by entity**
 | Entity   | Fields searched                                                      |
 |----------|----------------------------------------------------------------------|
-| drivers  | first + last name, email, username, driver_company_id                |
+| drivers  | first + last name, email, username                                   |
 | vehicles | number, VIN, make, model, license_plate_number                       |
 | assets   | name, VIN, make, model, license_plate_number, type, custom_type      |
 
