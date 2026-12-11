@@ -218,7 +218,6 @@ create index IF not exists idx_cn_vehicles_current_driver on cn_vehicles using b
 | location_lon                        | float8       | NO       |                   | Longitude of the vehicle's current location       |
 | location_bearing                    | float8       | YES      | NULL              | Bearing of the vehicle, in degrees                |
 | location_type                       | text         | YES      | NULL              | Type of movement or status of vehicle             |
-| h3cell                              | text[]       | YES      | NULL              | Hexagonal cell ids current location belongs to    |
 | odometer                            | float8       | YES      | NULL              | Vehicle's odometer reading, in miles              |
 | engine_hours                        | float8       | YES      | NULL              | Total engine hours of the vehicle                 |
 | fuel_in_tank                        | float8       | YES      | NULL              | Current amount of fuel in the vehicle's tank      |
@@ -238,7 +237,6 @@ create table cn_vehicle_locations (
   location_lon double precision not null,
   location_type text null,
   location_bearing double precision null,
-  h3cell text[] null,
   odometer double precision null,
   engine_hours double precision null,
   fuel_in_tank double precision null,
@@ -249,13 +247,9 @@ create table cn_vehicle_locations (
 )
 partition by
   RANGE (location_time);
-create index IF not exists idx_cn_vehicle_locations_driver_time on only cn_vehicle_locations using btree (driver_id, location_time desc);
-create index IF not exists idx_cn_vehicle_locations_h3cell on only cn_vehicle_locations using gin (h3cell);
 create index IF not exists idx_cn_vehicle_locations_time on only cn_vehicle_locations using btree (location_time desc);
 create index IF not exists idx_cvl_p_vehicle_location_time on only cn_vehicle_locations using btree (vehicle_id, location_time desc);
 create index IF not exists idx_cvl_p_location_point on only cn_vehicle_locations using gist (location_point);
-create index IF not exists idx_cvl_p_location_time on only cn_vehicle_locations using btree (location_time desc);
-create index IF not exists idx_cn_vehicle_locations_point on only cn_vehicle_locations using gist (location_point);
 
 
 ## cn_latest_vehicle_locations
@@ -276,7 +270,6 @@ create index IF not exists idx_cn_vehicle_locations_point on only cn_vehicle_loc
 | location_bearing                    | float8       | YES      | NULL              | Bearing of the vehicle, in degrees                |
 | location_type                       | text         | YES      | NULL              | Type of movement or status of vehicle             |
 | location_id                         | uuid         | YES      | NULL              | Unique identifier of the vehicle location         |
-| h3cell                              | text[]       | YES      | NULL              | Hexagonal cell ids current location belongs to    |
 | odometer                            | float8       | YES      | NULL              | Vehicle's odometer reading, in miles              |
 | engine_hours                        | float8       | YES      | NULL              | Total engine hours of the vehicle                 |
 | fuel_in_tank                        | float8       | YES      | NULL              | Current amount of fuel in the vehicle's tank      |
@@ -295,7 +288,6 @@ create table cn_latest_vehicle_locations (
   vehicle_number text not null,
   location_bearing double precision null,
   location_type text null,
-  h3cell text[] null,
   odometer double precision null,
   engine_hours double precision null,
   fuel_in_tank double precision null,
@@ -308,7 +300,51 @@ create table cn_latest_vehicle_locations (
 );
 create index IF not exists cn_latest_vehicle_locations_location_point_idx on cn_latest_vehicle_locations using gist (location_point);
 create index IF not exists idx_cn_latest_vehicle_locations_driver on cn_latest_vehicle_locations using btree (driver_id);
-create index IF not exists idx_cn_latest_vehicle_locations_h3cell on cn_latest_vehicle_locations using gin (h3cell);
+
+
+## cn_vehicle_positions_15m
+
+> Fleet snapshots every 15 minutes: one row per vehicle per 15-minute mark, holding the vehicle's latest ping at or before that mark (within 15 days). Keeps 15 days. Built by `cn_refresh_position_snapshots()` from the pg_cron job `cn-position-snapshots`, and read by `cn_get_positions_at` so time jumps on the map are fast.
+
+### Table
+| Column                              | Type         | Nullable | Default           | Description                                       |
+|-------------------------------------|--------------|----------|-------------------|---------------------------------------------------|
+| snapshot_time                       | timestamptz  | NO       |                   | The 15-minute mark this row belongs to            |
+| vehicle_id                          | int8         | NO       |                   | Unique identifier of the vehicle                  |
+| driver_id                           | int8         | YES      |                   | Unique identifier of the driver at that ping      |
+| vehicle_number                      | text         | YES      |                   | Company-defined vehicle identifier                |
+| location_time                       | timestamptz  | NO       |                   | Timestamp of the vehicle's latest ping            |
+| location_lat                        | float8       | NO       |                   | Latitude at that ping                             |
+| location_lon                        | float8       | NO       |                   | Longitude at that ping                            |
+| location_bearing                    | float8       | YES      |                   | Bearing of the vehicle, in degrees                |
+| location_type                       | text         | YES      |                   | Type of movement or status of vehicle             |
+| speed                               | float8       | YES      |                   | Speed of the vehicle, in mph                      |
+| location_description                | text         | YES      |                   | Description of the vehicle's location             |
+| odometer                            | float8       | YES      |                   | Odometer reading, in miles                        |
+| engine_hours                        | float8       | YES      |                   | Total engine hours                                |
+| fuel_in_tank                        | float8       | YES      |                   | Fuel in tank at that ping                         |
+
+### DDL
+create table cn_vehicle_positions_15m (
+  snapshot_time timestamp with time zone not null,
+  vehicle_id bigint not null,
+  driver_id bigint null,
+  vehicle_number text null,
+  location_time timestamp with time zone not null,
+  location_lat double precision not null,
+  location_lon double precision not null,
+  location_bearing double precision null,
+  location_type text null,
+  speed double precision null,
+  location_description text null,
+  odometer double precision null,
+  engine_hours double precision null,
+  fuel_in_tank double precision null,
+  constraint cn_vehicle_positions_15m_pkey primary key (snapshot_time, vehicle_id)
+);
+grant select on cn_vehicle_positions_15m to anon, authenticated;
+select cron.schedule('cn-position-snapshots', '3,18,33,48 * * * *',
+  $job$ set statement_timeout = 0; select public.cn_refresh_position_snapshots(96); $job$);
 
 
 ## cn_assets
@@ -568,26 +604,28 @@ A **Driver** can be assigned to one **Vehicle** at a time. Each **Vehicle** has 
 | p_vehicle_id    | bigint      |         | Unique identifier of the vehicle                     |
 | p_start_time    | timestamptz |         | Start of the date range                              |
 | p_end_time      | timestamptz |         | End of the date range                                |
-| p_min_stop_mins | int         | 5       | Minutes of inactivity between pings to define a stop |
+| p_min_stop_mins | int         | 5       | Minutes at rest (within 100 m) that make a stop      |
 
 **Returns**
 | Column             | Type        | Description                                     |
 |--------------------|-------------|-------------------------------------------------|
 | trip_number        | int         | Sequential trip number within the date range    |
-| trip_start         | timestamptz | Timestamp of the first ping in the trip         |
-| trip_end           | timestamptz | Timestamp of the last ping in the trip          |
+| trip_start         | timestamptz | Departure: last ping of the stop before the trip |
+| trip_end           | timestamptz | Arrival: first ping of the stop after the trip  |
 | duration_mins      | numeric     | Duration of the trip in minutes                 |
 | distance_km        | numeric     | Distance traveled during the trip in kilometers |
 | start_description  | text        | Location description at trip start              |
 | end_description    | text        | Location description at trip end                |
 | max_speed          | numeric     | Maximum speed recorded during the trip in mph   |
-| avg_speed          | numeric     | Average speed recorded during the trip in mph   |
+| avg_speed          | numeric     | Distance ÷ duration, in mph                     |
 | ping_count         | bigint      | Number of location pings in the trip            |
 
 **Notes**
-- Trip boundaries are detected when the gap between consecutive pings exceeds `p_min_stop_mins`, or when `location_type = 'engine_off'`.
-- Trips with only one ping are excluded (`HAVING COUNT(*) > 1`).
-- Distance is calculated by summing `ST_Distance` between consecutive pings within each trip.
+- A trip ends at a stop. A stop is the vehicle staying within 100 m for `p_min_stop_mins` or more, or with the engine off for 2+ minutes (`engine_stop` to the next `engine_start`); or a `p_min_stop_mins`+ gap in pings that the vehicle didn't move across.
+- Speed under 3 mph counts as rest. Engine pings always report speed 0, so they can't make a stop on their own (some vehicles' ignition signal flaps every few seconds, even while driving).
+- Trips need 2+ pings and must cover at least 100 m. They are cut at the edges of the date range.
+- Distance is the sum of `ST_Distance` between consecutive pings within each trip.
+- Detection lives in `cn_trip_pings`.
 
 ---
 
@@ -631,7 +669,7 @@ A **Driver** can be assigned to one **Vehicle** at a time. Each **Vehicle** has 
 | p_vehicle_id    | bigint      |         | Unique identifier of the vehicle                     |
 | p_start_time    | timestamptz |         | Start of the date range                              |
 | p_end_time      | timestamptz |         | End of the date range                                |
-| p_min_stop_mins | int         | 5       | Minutes of inactivity between pings to define a stop |
+| p_min_stop_mins | int         | 5       | Minutes at rest (within 100 m) that make a stop      |
 
 **Returns**
 | Column               | Type             | Description                                 |
@@ -646,9 +684,41 @@ A **Driver** can be assigned to one **Vehicle** at a time. Each **Vehicle** has 
 | location_description | text             | Human-readable location description         |
 
 **Notes**
-- Uses the same trip detection logic as `cn_get_trips_by_vehicle` — trip numbers are consistent between the two functions.
+- Reads from `cn_trip_pings`, as `cn_get_trips_by_vehicle` does, so trip numbers always match.
 - Results are ordered by `trip_number, location_time ASC`.
 - Group by `trip_number` in the frontend to draw one polyline per trip.
+
+---
+
+### cn_trip_pings
+
+> Shared trip detection. Returns each ping that belongs to a trip, with its trip number. Used by `cn_get_trips_by_vehicle` and `cn_get_routes_by_vehicle`.
+
+**Parameters**
+| Parameter       | Type        | Default | Description                                          |
+|-----------------|-------------|---------|------------------------------------------------------|
+| p_vehicle_id    | bigint      |         | Unique identifier of the vehicle                     |
+| p_start_time    | timestamptz |         | Start of the date range                              |
+| p_end_time      | timestamptz |         | End of the date range                                |
+| p_min_stop_mins | int         | 5       | Minutes at rest (within 100 m) that make a stop      |
+
+**Returns**
+| Column               | Type             | Description                                           |
+|----------------------|------------------|-------------------------------------------------------|
+| trip_number          | int              | Trip number, in time order                            |
+| location_time        | timestamptz      | Timestamp when the ping was recorded                  |
+| location_lat         | double precision | Latitude of the ping                                  |
+| location_lon         | double precision | Longitude of the ping                                 |
+| location_bearing     | double precision | Bearing of the vehicle in degrees                     |
+| speed                | double precision | Speed of the vehicle in mph                           |
+| location_type        | text             | Type of movement or status                            |
+| location_description | text             | Human-readable location description                   |
+| meters_to_next       | double precision | Distance to the trip's next ping (null on its last)   |
+
+**Notes**
+- Stop rules are listed under `cn_get_trips_by_vehicle`.
+- Each trip includes its departure ping (last ping of the stop before) and arrival ping (first ping of the stop after); stop pings in between are not included. A one-ping stop is both the arrival of one trip and the departure of the next.
+- Ordered by `trip_number, location_time`.
 
 ---
 
@@ -683,6 +753,40 @@ A **Driver** can be assigned to one **Vehicle** at a time. Each **Vehicle** has 
 - Returns one row per vehicle — the most recent ping within the lookback window at or before `p_time`.
 - Vehicles with no pings in the lookback window are excluded from results.
 - `vehicle_id` and `driver_id` are returned as `text` to prevent JavaScript precision loss on large `bigint` values.
+- Lookbacks of 15 minutes or less query `cn_vehicle_locations` directly. Longer lookbacks start from the nearest snapshot in `cn_vehicle_positions_15m` at or before `p_time` (up to 1 hour earlier) and add the pings since; outside the snapshot range they fall back to the per-vehicle lookup.
+
+---
+
+### cn_build_position_snapshot
+
+> Builds (or rebuilds) the `cn_vehicle_positions_15m` rows for one 15-minute mark. Called by `cn_refresh_position_snapshots`.
+
+**Parameters**
+| Parameter  | Type        | Default | Description                     |
+|------------|-------------|---------|---------------------------------|
+| p_snapshot | timestamptz |         | The 15-minute mark to build     |
+
+**Returns** `integer`: number of vehicles in the snapshot.
+
+**Notes**
+- Starts from the previous snapshot (15 minutes earlier) and replaces the vehicles that pinged since, so it only reads 15 minutes of pings. Without a previous snapshot, each vehicle is looked up over 15 days instead (slower; only needed once).
+
+---
+
+### cn_refresh_position_snapshots
+
+> Keeps `cn_vehicle_positions_15m` current. Run every 15 minutes by the pg_cron job `cn-position-snapshots`.
+
+**Parameters**
+| Parameter       | Type | Default | Description                                         |
+|-----------------|------|---------|-----------------------------------------------------|
+| p_max_snapshots | int  | 96      | Most snapshots to build in one run (96 = one day)   |
+
+**Returns** `text`: a summary of the run.
+
+**Notes**
+- Builds snapshots up to the newest ping in history, rebuilds the last 2 hours each run (for late pings), and deletes snapshots older than 15 days.
+- Safe to run any time; overlapping runs skip. A 15-day backfill takes several runs.
 
 ---
 
@@ -874,7 +978,8 @@ A **Driver** can be assigned to one **Vehicle** at a time. Each **Vehicle** has 
 - `cn_events` stores safety and performance events (speeding, harsh braking, etc.) from the past two weeks — filter on `type` for programmatic use, display `type_pretty` in the UI.
 - Events cover an interval, not a point in time. Always filter on `start_time` rather than mixing `start_time` and `end_time` across queries.
 - `cn_geofences` has no FK relationships — geofence monitoring is handled separately. Spatial mapping uses PostGIS (`location_points`, `centroid`) or the `h3cell` array.
+- `cn_vehicle_positions_15m` holds 15-minute fleet snapshots for 15 days, refreshed by pg_cron (`cn-position-snapshots`). Time jumps on the map read from it via `cn_get_positions_at`.
 - `cn_assets` has no FK relationships — assets are tracked independently of drivers and vehicles.
 - Driver assignment on `cn_latest_vehicle_locations.driver_id` is updated separately from location data and may lag behind `location_time` by up to the sync interval.
-- H3 cell arrays (`h3cell`) store 16 resolution levels (0–15) generated at insert time. Postgres arrays are 1-indexed, so `h3cell[1]` = resolution 0 (coarsest) and `h3cell[16]` = resolution 15 (finest).
-- Trip detection logic (5-minute stop rule) is implemented in `cn_get_trips_by_vehicle` and `cn_get_routes_by_vehicle` — see Database Functions.
+- `cn_geofences.h3cell` stores 16 H3 resolution levels (0–15) generated at insert time. The vehicle location tables no longer have an `h3cell` column; use PostGIS (`location_point`) for spatial queries on them. Postgres arrays are 1-indexed, so `h3cell[1]` = resolution 0 (coarsest) and `h3cell[16]` = resolution 15 (finest).
+- Trip detection lives in `cn_trip_pings`: a stop is 5+ minutes within 100 m, 2+ minutes with the engine off, or a 5+ minute ping gap without movement. See Database Functions.
